@@ -99,6 +99,8 @@ class SlideDataset(Dataset):
     workers each get their own file descriptors (OpenSlide is not fork-safe).
     """
 
+    MAX_OPEN_SLIDES = 16  # LRU cap per worker to limit memory
+
     def __init__(self, records, slide_index, patch_size, base_tf, aug_tf=None):
         """
         records:  list of (slide_id, patch_idx_in_slide, label, augment_flag)
@@ -110,13 +112,25 @@ class SlideDataset(Dataset):
         self.aug_tf = aug_tf or base_tf
         # Opened lazily per worker — never populated before fork
         self._slides = None
+        self._access_order = None  # tracks LRU order
 
     def _open_slide(self, slide_id):
         if self._slides is None:
             self._slides = {}
-        if slide_id not in self._slides:
-            path = self.slide_index[slide_id]['slide_path']
-            self._slides[slide_id] = openslide.OpenSlide(path)
+            self._access_order = []
+        if slide_id in self._slides:
+            # Move to end (most recently used)
+            self._access_order.remove(slide_id)
+            self._access_order.append(slide_id)
+            return self._slides[slide_id]
+        # Evict least-recently-used if at capacity
+        while len(self._slides) >= self.MAX_OPEN_SLIDES:
+            evict_id = self._access_order.pop(0)
+            self._slides[evict_id].close()
+            del self._slides[evict_id]
+        path = self.slide_index[slide_id]['slide_path']
+        self._slides[slide_id] = openslide.OpenSlide(path)
+        self._access_order.append(slide_id)
         return self._slides[slide_id]
 
     def __len__(self):
