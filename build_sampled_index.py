@@ -14,7 +14,7 @@ def build_balanced_index(full_index, seed=42):
 
     for slide_id, info in full_index.items():
         tumour_entries.extend(
-            (slide_id, p) for p in info["patches"] if p[2]
+            (slide_id, p) for p in info["patches"] if p[2]  # is_tumor at index 2
         )
         normals_by_slide[slide_id] = [
             (slide_id, p) for p in info["patches"] if not p[2]

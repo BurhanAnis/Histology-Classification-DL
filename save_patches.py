@@ -99,7 +99,8 @@ def main():
         level = info['level']
         downsample = slide.level_downsamples[level]
 
-        for (y, x, is_tumor) in info['patches']:
+        for patch_data in info['patches']:
+            y, x, is_tumor = patch_data[0], patch_data[1], patch_data[2]
             # Convert level-coordinates to level-0
             loc = (int(x * downsample), int(y * downsample))
             patch = slide.read_region(loc, level, (args.patch_size, args.patch_size)).convert('RGB')

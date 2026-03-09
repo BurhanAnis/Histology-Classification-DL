@@ -1,6 +1,7 @@
 import openslide
 import numpy as np
 import cv2
+import pandas as pd
 from patchify import patchify
 from PIL import Image
 from shapely.geometry import Polygon, box
@@ -19,6 +20,16 @@ logger = logging.getLogger(__name__)
 
 TUMOR_GROUPS = {'Tumor', 'metastases'}
 EXCLUSION_GROUPS = {'Exclusion'}
+
+
+def load_slide_labels(labels_xlsx):
+    """Load slide-level labels from the Camelyon+(4-classes).xlsx file.
+
+    Returns:
+        dict mapping slide_id -> tumor_type (negative/itc/micro/macro)
+    """
+    df = pd.read_excel(labels_xlsx)
+    return dict(zip(df['slide'], df['label']))
 
 
 def parse_annotations(annot_path):
@@ -91,8 +102,8 @@ def get_tissue_mask(slide, level):
     return mask_thumbnail
 
 
-def get_tiles(slide, mask_thumbnail, tumor_geom, level, target_level,
-              patch_size=256, tissue_thresh=0.2):
+def get_tiles(slide, mask_thumbnail, tumor_geom, slide_tumor_type,
+              level, target_level, patch_size=256, tissue_thresh=0.2):
     """Identify tissue patches and label them via geometric intersection.
 
     Tissue detection uses the low-res mask_thumbnail at `level`.
@@ -100,8 +111,8 @@ def get_tiles(slide, mask_thumbnail, tumor_geom, level, target_level,
     coordinate space — no rasterization, no resolution loss.
 
     Returns:
-        tissue_patches: list of (y, x, is_tumor) at target_level coordinates
-        low_mag_coords: list of (row, col, is_tumor) at work_level (for visualisation)
+        tissue_patches: list of (y, x, is_tumor, tumor_type) at target_level coords
+        low_mag_coords: list of (row, col, is_tumor, tumor_type) at work_level
     """
     thumbnail_dims = slide.level_dimensions[level]
     dims_target = slide.level_dimensions[target_level]
@@ -144,14 +155,16 @@ def get_tiles(slide, mask_thumbnail, tumor_geom, level, target_level,
                 patch_box = box(x0, y0, x1, y1)
                 is_tumor = bool(tree.query(patch_box, predicate='intersects').size > 0)
 
-            tissue_patches.append((y, x, is_tumor))
-            low_mag_coords.append((i, j, is_tumor))
+            tumor_type = slide_tumor_type if is_tumor else 'negative'
+
+            tissue_patches.append((y, x, is_tumor, tumor_type))
+            low_mag_coords.append((i, j, is_tumor, tumor_type))
 
     return tissue_patches, low_mag_coords
 
 
 def build_slide_index(images_dir, annotations_dir, level, target_level,
-                      patch_size, base_mag=40.0):
+                      patch_size, slide_labels, base_mag=40.0):
 
     slide_index = {}
 
@@ -166,7 +179,9 @@ def build_slide_index(images_dir, annotations_dir, level, target_level,
         try:
             fname = os.path.basename(slide_path)
             slide_id, _ = os.path.splitext(fname)
-            label = slide_id.split('_')[0]
+
+            # Look up slide-level label from xlsx
+            slide_tumor_type = slide_labels.get(slide_id, 'negative')
 
             annot_path = os.path.join(annotations_dir, slide_id + '.xml')
             if not os.path.exists(annot_path):
@@ -190,19 +205,20 @@ def build_slide_index(images_dir, annotations_dir, level, target_level,
                 slide=slide,
                 mask_thumbnail=mask_thumb,
                 tumor_geom=tumor_geom,
+                slide_tumor_type=slide_tumor_type,
                 level=level,
                 target_level=target_level,
                 patch_size=patch_size,
             )
 
-            n_tumor = sum(1 for _, _, t in patches if t)
+            n_tumor = sum(1 for p in patches if p[2])
             n_normal = len(patches) - n_tumor
-            logger.info("  %s: %d patches (%d tumor, %d normal)",
-                        slide_id, len(patches), n_tumor, n_normal)
+            logger.info("  %s: %d patches (%d tumor [%s], %d normal)",
+                        slide_id, len(patches), n_tumor, slide_tumor_type, n_normal)
 
             slide_index[slide_id] = {
                 'slide_path': slide_path,
-                'label': label,
+                'slide_label': slide_tumor_type,
                 'annotation_path': annot_path,
                 'level': target_level,
                 'work_level': level,
@@ -225,6 +241,8 @@ if __name__ == "__main__":
                         help="Directory containing .tif slide images (can be recursive)")
     parser.add_argument('--annotations_dir', type=str, required=True,
                         help="Directory containing annotation .xml files")
+    parser.add_argument('--labels_xlsx', type=str, required=True,
+                        help="Path to Camelyon+(4-classes).xlsx with slide-level labels")
     parser.add_argument('--working_level', type=int, default=7,
                         help="Level used to compute tissue masks (default: 7)")
     parser.add_argument('--patch_size', type=int, default=256,
@@ -239,6 +257,9 @@ if __name__ == "__main__":
 
     os.makedirs(args.out_dir, exist_ok=True)
 
+    slide_labels = load_slide_labels(args.labels_xlsx)
+    logger.info("Loaded labels for %d slides from %s", len(slide_labels), args.labels_xlsx)
+
     for target_level in range(0, args.max_target_level + 1):
         index = build_slide_index(
             images_dir=args.images_dir,
@@ -246,6 +267,7 @@ if __name__ == "__main__":
             level=args.working_level,
             target_level=target_level,
             patch_size=args.patch_size,
+            slide_labels=slide_labels,
             base_mag=args.base_mag,
         )
 
@@ -256,7 +278,7 @@ if __name__ == "__main__":
 
         total_patches = sum(len(info['patches']) for info in index.values())
         total_tumor = sum(
-            sum(1 for _, _, t in info['patches'] if t)
+            sum(1 for p in info['patches'] if p[2])
             for info in index.values()
         )
         print(f"Saved {fname} ({len(index)} slides, "

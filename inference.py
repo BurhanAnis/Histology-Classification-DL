@@ -39,8 +39,9 @@ def main():
 
     # device
     device = (
-        torch.device('mps') if torch.backends.mps.is_available()
-        else torch.device('cuda') if torch.cuda.is_available()
+        torch.device('cuda') if torch.cuda.is_available()
+        else torch.device('mps') if hasattr(torch.backends, 'mps')
+             and torch.backends.mps.is_available()
         else torch.device('cpu')
     )
 
@@ -73,7 +74,8 @@ def main():
         probs_list = []
         preds_list = []
 
-        for (y, x, _) in tqdm(patches, desc=slide_id):
+        for patch_data in tqdm(patches, desc=slide_id):
+            y, x = patch_data[0], patch_data[1]
             loc = (int(x * downsample), int(y * downsample))
             patch = slide.read_region(loc, level,
                                       (args.patch_size, args.patch_size)).convert("RGB")

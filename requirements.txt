@@ -51,6 +51,7 @@ numpy==1.26.4
 opencv-python==4.11.0.86
 openslide-bin==4.0.0.6
 openslide-python==1.4.1
+openpyxl==3.1.5
 packaging==24.2
 pandas==2.2.3
 parso==0.8.4

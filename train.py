@@ -3,6 +3,7 @@ import os
 import json
 import pickle
 import io
+import re
 import logging
 from datetime import datetime
 from collections import defaultdict
@@ -22,7 +23,7 @@ import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms, models
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, GroupShuffleSplit
 from sklearn.metrics import (confusion_matrix, ConfusionMatrixDisplay,
                              roc_curve, auc, precision_recall_curve,
                              average_precision_score)
@@ -76,6 +77,17 @@ def setup_logger(run_dir):
     return logger
 
 
+def get_patient_id(slide_id):
+    """Extract patient-level ID from a slide ID.
+
+    patient_004_node_2  -> patient_004
+    random_slide_42     -> random_slide_42  (treated as its own 'patient')
+    test_001            -> test_001
+    """
+    m = re.match(r'(patient_\d+)', slide_id)
+    return m.group(1) if m else slide_id
+
+
 # ---------------------------------------------------------------------------
 # Datasets
 # ---------------------------------------------------------------------------
@@ -83,9 +95,8 @@ def setup_logger(run_dir):
 class SlideDataset(Dataset):
     """On-the-fly patch extraction from whole-slide images via the index.
 
-    Each item is identified by (slide_id, patch_index) so that we can read
-    the region directly from the slide.  Slide handles are opened lazily
-    per-worker to play nicely with DataLoader multiprocessing.
+    Slide handles are opened lazily per-worker so that forked DataLoader
+    workers each get their own file descriptors (OpenSlide is not fork-safe).
     """
 
     def __init__(self, records, slide_index, patch_size, base_tf, aug_tf=None):
@@ -97,9 +108,12 @@ class SlideDataset(Dataset):
         self.patch_size = patch_size
         self.base_tf = base_tf
         self.aug_tf = aug_tf or base_tf
-        self._slides = {}
+        # Opened lazily per worker — never populated before fork
+        self._slides = None
 
     def _open_slide(self, slide_id):
+        if self._slides is None:
+            self._slides = {}
         if slide_id not in self._slides:
             path = self.slide_index[slide_id]['slide_path']
             self._slides[slide_id] = openslide.OpenSlide(path)
@@ -111,7 +125,8 @@ class SlideDataset(Dataset):
     def __getitem__(self, idx):
         slide_id, patch_idx, label, aug_flag = self.records[idx]
         info = self.slide_index[slide_id]
-        y, x, _ = info['patches'][patch_idx]
+        patch_data = info['patches'][patch_idx]
+        y, x = patch_data[0], patch_data[1]
         level = info['level']
 
         slide = self._open_slide(slide_id)
@@ -284,30 +299,58 @@ def build_records(slide_index):
     """Build a flat list of (slide_id, patch_idx, label) from the index."""
     records = []
     for slide_id, info in slide_index.items():
-        for patch_idx, (_, _, is_tumor) in enumerate(info['patches']):
+        for patch_idx, patch_data in enumerate(info['patches']):
+            is_tumor = patch_data[2]
             records.append((slide_id, patch_idx, int(is_tumor)))
     return records
 
 
-def split_records(records, val_size, seed):
-    """Split records into train/val/test by slide_id prefix."""
-    test_records = [r for r in records if r[0].startswith('test')]
-    trainval_records = [r for r in records if not r[0].startswith('test')]
+def split_records_by_patient(records, test_size, val_size, seed):
+    """Split records into train/val/test at the patient level.
 
-    if not trainval_records:
-        return [], [], test_records
+    All slides (nodes) from the same patient stay in the same partition.
+    """
+    # Map each record to its patient
+    patient_ids = np.array([get_patient_id(r[0]) for r in records])
+    labels = np.array([r[2] for r in records])
+    unique_patients = np.unique(patient_ids)
 
-    labels = np.array([r[2] for r in trainval_records])
-    indices = np.arange(len(trainval_records))
+    # Per-patient majority label (for stratification)
+    patient_label = {}
+    for pid in unique_patients:
+        mask = patient_ids == pid
+        patient_label[pid] = int(labels[mask].sum() > 0)  # 1 if any tumor patch
+    patient_labels_arr = np.array([patient_label[p] for p in unique_patients])
 
-    train_idx, val_idx = train_test_split(
-        indices, test_size=val_size,
-        stratify=labels, random_state=seed
+    # First split: test set
+    gss_test = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
+    # GroupShuffleSplit needs groups at sample level; we work at patient level
+    trainval_patients_idx, test_patients_idx = next(
+        gss_test.split(unique_patients, patient_labels_arr, groups=unique_patients)
     )
+    test_patients = set(unique_patients[test_patients_idx])
+    trainval_patients = unique_patients[trainval_patients_idx]
+    trainval_labels = patient_labels_arr[trainval_patients_idx]
 
-    train_records = [trainval_records[i] for i in train_idx]
-    val_records = [trainval_records[i] for i in val_idx]
-    return train_records, val_records, test_records
+    # Second split: val from trainval
+    gss_val = GroupShuffleSplit(n_splits=1, test_size=val_size, random_state=seed)
+    train_patients_idx, val_patients_idx = next(
+        gss_val.split(trainval_patients, trainval_labels, groups=trainval_patients)
+    )
+    val_patients = set(trainval_patients[val_patients_idx])
+    train_patients = set(trainval_patients[train_patients_idx])
+
+    train_rec, val_rec, test_rec = [], [], []
+    for r in records:
+        pid = get_patient_id(r[0])
+        if pid in test_patients:
+            test_rec.append(r)
+        elif pid in val_patients:
+            val_rec.append(r)
+        else:
+            train_rec.append(r)
+
+    return train_rec, val_rec, test_rec, train_patients, val_patients, test_patients
 
 
 def augment_records(records, aug_factor):
@@ -339,11 +382,13 @@ def main():
     parser.add_argument('--lr', type=float, default=1e-3)
     parser.add_argument('--aug_factor', type=int, default=5,
                         help='Extra augmented copies of each positive patch')
-    parser.add_argument('--val_size', type=float, default=0.1)
+    parser.add_argument('--test_size', type=float, default=0.2,
+                        help='Fraction of patients held out for test')
+    parser.add_argument('--val_size', type=float, default=0.1,
+                        help='Fraction of remaining patients for validation')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--ohem_ratio', type=float, default=None,
                         help='Hard neg:pos ratio per batch (default: auto from data)')
-
     parser.add_argument('--save_interval', type=int, default=5)
     parser.add_argument('--run_dir', type=str, default=None,
                         help='Override run output directory (default: runs/<timestamp>)')
@@ -364,9 +409,14 @@ def main():
         slide_index = pickle.load(f)
     log.info("Loaded index: %d slides", len(slide_index))
 
-    # --- build and split records ---
+    # --- build and split records (patient-level) ---
     all_records = build_records(slide_index)
-    train_rec, val_rec, test_rec = split_records(all_records, args.val_size, args.seed)
+    (train_rec, val_rec, test_rec,
+     train_patients, val_patients, test_patients) = split_records_by_patient(
+        all_records, args.test_size, args.val_size, args.seed)
+
+    log.info("Patient split — train: %d, val: %d, test: %d",
+             len(train_patients), len(val_patients), len(test_patients))
 
     train_aug = augment_records(train_rec, args.aug_factor)
     val_aug = [(sid, pi, lb, False) for sid, pi, lb in val_rec]
@@ -398,8 +448,12 @@ def main():
         log.info("Manual ohem_ratio: %.2f", args.ohem_ratio)
 
     # save config (after auto-params are resolved)
+    config = vars(args).copy()
+    config['train_patients'] = sorted(train_patients)
+    config['val_patients'] = sorted(val_patients)
+    config['test_patients'] = sorted(test_patients)
     with open(os.path.join(run_dir, 'run_config.json'), 'w') as f:
-        json.dump(vars(args), f, indent=2)
+        json.dump(config, f, indent=2)
 
     # --- transforms ---
     norm = transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
@@ -418,22 +472,24 @@ def main():
         log.info("Using LMDB backend: %s", args.lmdb_path)
         # Build LMDB keys the same way save_patches.py does (global counter)
         lmdb_keys, lmdb_labels = [], []
+        lmdb_slide_ids = []
         count = 0
         for slide_id, info in slide_index.items():
-            for (_, _, is_tumor) in info['patches']:
+            for patch_data in info['patches']:
+                is_tumor = patch_data[2]
                 lmdb_keys.append(f"{slide_id}_{count:06d}")
                 lmdb_labels.append(1 if is_tumor else 0)
+                lmdb_slide_ids.append(slide_id)
                 count += 1
         lmdb_labels = np.array(lmdb_labels, dtype=np.int64)
 
-        all_idx = np.arange(len(lmdb_keys))
-        test_idx = [i for i, k in enumerate(lmdb_keys)
-                    if lmdb_keys[i].split('_')[0] == 'test']
-        trainval_idx = np.setdiff1d(all_idx, test_idx)
-        train_idx, val_idx = train_test_split(
-            trainval_idx, test_size=args.val_size,
-            stratify=lmdb_labels[trainval_idx], random_state=args.seed
-        )
+        # Split LMDB entries by patient membership
+        train_lmdb_idx = [i for i, sid in enumerate(lmdb_slide_ids)
+                          if get_patient_id(sid) in train_patients]
+        val_lmdb_idx = [i for i, sid in enumerate(lmdb_slide_ids)
+                        if get_patient_id(sid) in val_patients]
+        test_lmdb_idx = [i for i, sid in enumerate(lmdb_slide_ids)
+                         if get_patient_id(sid) in test_patients]
 
         def make_lmdb_entries(indices, augment=False):
             out_k, out_l, out_f = [], [], []
@@ -448,9 +504,9 @@ def main():
                         out_f.append(True)
             return out_k, out_l, out_f
 
-        tk, tl, tf_ = make_lmdb_entries(train_idx, augment=True)
-        vk, vl, vf = make_lmdb_entries(val_idx)
-        tek, tel, tef = make_lmdb_entries(test_idx)
+        tk, tl, tf_ = make_lmdb_entries(train_lmdb_idx, augment=True)
+        vk, vl, vf = make_lmdb_entries(val_lmdb_idx)
+        tek, tel, tef = make_lmdb_entries(test_lmdb_idx)
 
         train_ds = LMDBAugDataset(args.lmdb_path, tk, tl, tf_, base_tf, aug_tf)
         val_ds = LMDBAugDataset(args.lmdb_path, vk, vl, vf, base_tf, base_tf)
@@ -649,6 +705,8 @@ def main():
         probs = np.array(data['probs'])
         slide_rows.append({
             'slide_id': sid,
+            'slide_label': slide_index.get(sid, {}).get('slide_label', ''),
+            'patient_id': get_patient_id(sid),
             'n_patches': len(trues),
             'n_tumor_true': int(trues.sum()),
             'n_tumor_pred': int(preds.sum()),
