@@ -32,8 +32,17 @@ def load_slide_labels(labels_xlsx):
     return dict(zip(df['slide'], df['label']))
 
 
-def parse_annotations(annot_path):
+def parse_annotations(annot_path, is_tumor_slide=False):
     """Parse ASAP XML and return tumor and exclusion polygons in level-0 coordinates.
+
+    The Camelyon+ dataset uses three conventions for tumor annotations:
+      - PartOfGroup='metastases' (original CAMELYON17 patient slides)
+      - PartOfGroup='Tumor' (original CAMELYON16/test slides)
+      - PartOfGroup='None' (new annotations added by Camelyon+ for previously
+        unannotated tumor slides)
+
+    When is_tumor_slide=True (slide has a positive label in the xlsx), polygons
+    with PartOfGroup='None' are treated as tumor annotations.
 
     Returns:
         tumor_polys:     list of Shapely Polygon objects (tumor regions)
@@ -45,6 +54,12 @@ def parse_annotations(annot_path):
     tumor_polys = []
     exclusion_polys = []
 
+    # Check if this XML has any explicit tumor group annotations
+    has_explicit_tumor = any(
+        annot.get('PartOfGroup', '') in TUMOR_GROUPS
+        for annot in root.findall('.//Annotation')
+    )
+
     for annot in root.findall('.//Annotation'):
         group = annot.get('PartOfGroup', '')
 
@@ -52,6 +67,11 @@ def parse_annotations(annot_path):
             target = tumor_polys
         elif group in EXCLUSION_GROUPS:
             target = exclusion_polys
+        elif group == 'None' and is_tumor_slide and not has_explicit_tumor:
+            # Camelyon+ added tumor annotations with PartOfGroup='None'
+            # Only treat as tumor if slide is labeled positive AND there are
+            # no explicit tumor groups (to avoid misinterpreting tissue contours)
+            target = tumor_polys
         else:
             continue
 
@@ -195,7 +215,8 @@ def build_slide_index(images_dir, annotations_dir, level, target_level,
 
             tumor_geom = None
             if annot_path:
-                tumor_polys, exclusion_polys = parse_annotations(annot_path)
+                is_tumor_slide = slide_tumor_type != 'negative'
+                tumor_polys, exclusion_polys = parse_annotations(annot_path, is_tumor_slide)
                 tumor_geom = build_tumor_geometry(tumor_polys, exclusion_polys)
                 if tumor_geom is not None:
                     logger.info("  %s: %d tumor polys, %d exclusion polys",
